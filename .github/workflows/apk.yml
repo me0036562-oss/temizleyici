@@ -1,0 +1,177 @@
+name: APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p app/src/main/java/com/temizleyici
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.temizleyici'
+              compileSdk 34
+              defaultConfig { applicationId 'com.temizleyici'; minSdk 30; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+              <application android:label="Temizleyici" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/temizleyici/MainActivity.java <<'EOF'
+          package com.temizleyici;
+
+          import android.app.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.os.storage.StorageManager;
+          import android.provider.Settings;
+          import android.text.format.Formatter;
+          import android.widget.*;
+          import java.io.File;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private final List<File> junk = new ArrayList<>();
+              private long total;
+              private TextView info;
+              private Button scan, delete;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 96, 48, 48);
+                  scan = button(root, "Atık dosyaları tara", this::scan);
+                  delete = button(root, "Bulunanları sil", this::confirm);
+                  delete.setEnabled(false);
+                  button(root, "Uygulama önbelleğini temizle", this::clearCache);
+                  button(root, "Tam temizlik komutunu kopyala", () -> {
+                      ClipboardManager c = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                      c.setPrimaryClip(ClipData.newPlainText("komut", "pm trim-caches 999G"));
+                      toast("Kopyalandı. Brevent'te çalıştır.");
+                  });
+                  info = new TextView(this);
+                  info.setTextSize(14);
+                  ScrollView s = new ScrollView(this);
+                  s.addView(info);
+                  root.addView(s);
+                  setContentView(root);
+              }
+
+              private Button button(LinearLayout root, String text, Runnable action) {
+                  Button btn = new Button(this);
+                  btn.setText(text);
+                  btn.setOnClickListener(v -> action.run());
+                  root.addView(btn);
+                  return btn;
+              }
+
+              private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_LONG).show(); }
+
+              private boolean permitted() {
+                  if (Environment.isExternalStorageManager()) return true;
+                  toast("Dosya erişimi iznini aç, sonra tekrar bas.");
+                  startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                          Uri.parse("package:" + getPackageName())));
+                  return false;
+              }
+
+              private void scan() {
+                  if (!permitted()) return;
+                  scan.setEnabled(false);
+                  delete.setEnabled(false);
+                  info.setText("Taranıyor...");
+                  new Thread(() -> {
+                      List<File> found = new ArrayList<>();
+                      File base = Environment.getExternalStorageDirectory();
+                      walk(base, false, found);
+                      long size = 0;
+                      StringBuilder list = new StringBuilder();
+                      for (File f : found) {
+                          size += f.length();
+                          list.append(f.getPath().replace(base.getPath(), "")).append('\n');
+                      }
+                      long sum = size;
+                      runOnUiThread(() -> {
+                          junk.clear();
+                          junk.addAll(found);
+                          total = sum;
+                          info.setText(found.size() + " dosya, " + Formatter.formatFileSize(this, sum) + "\n\n" + list);
+                          scan.setEnabled(true);
+                          delete.setEnabled(!found.isEmpty());
+                      });
+                  }).start();
+              }
+
+              private void walk(File dir, boolean thumbs, List<File> out) {
+                  File[] files = dir.listFiles();
+                  if (files == null) return;
+                  for (File f : files) {
+                      String n = f.getName().toLowerCase(Locale.ROOT);
+                      if (f.isDirectory()) {
+                          if (!n.equals("android")) walk(f, thumbs || n.equals(".thumbnails"), out);
+                      } else if (thumbs || n.endsWith(".tmp") || n.endsWith(".temp") || n.endsWith(".log")) {
+                          out.add(f);
+                      }
+                  }
+              }
+
+              private void confirm() {
+                  new AlertDialog.Builder(this)
+                          .setMessage(junk.size() + " dosya kalıcı olarak silinsin mi?")
+                          .setPositiveButton("Sil", (d, w) -> {
+                              int count = 0;
+                              for (File f : junk) if (f.delete()) count++;
+                              junk.clear();
+                              delete.setEnabled(false);
+                              info.setText(count + " dosya silindi (taramada toplam " + Formatter.formatFileSize(this, total) + ").");
+                          })
+                          .setNegativeButton("Vazgeç", null)
+                          .show();
+              }
+
+              private void clearCache() {
+                  if (!permitted()) return;
+                  try {
+                      startActivityForResult(new Intent(StorageManager.ACTION_CLEAR_APP_CACHE), 1);
+                  } catch (Exception e) {
+                      toast("Telefon bu ekranı desteklemiyor. Brevent komutunu kullan.");
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Temizleyici
+          path: app/build/outputs/apk/debug/app-debug.apk
